@@ -31,9 +31,11 @@
 发布时必须先重新生成便携 ZIP，再构建 EXE；单 EXE 构建器会复用已存在的 ZIP：
 
 ```text
-runtime\python.exe -X utf8 scripts\build_portable.py --zip-only
+runtime\python.exe -I -X utf8 -c "import sys,runpy; sys.path.insert(0,'scripts'); sys.argv=['scripts/build_portable.py','--zip-only']; runpy.run_path(sys.argv[0],run_name='__main__')"
 <build-python> scripts\build_single_exe.py
 runtime\python.exe -I -X utf8 scripts\verify_single_exe.py dist\KohakuTerrarium-MCP-Client.exe --report dist\exe-verification.json
 ```
+
+便携 runtime 使用隔离的 `._pth`，上述 ZIP 命令显式添加项目 `scripts` 路径，以允许构建脚本导入同目录的辅助模块。
 
 构建环境需安装 `requirements-build.txt` 指定版本的 PyInstaller。便携运行环境和打包环境可以分开，避免向交付包中加入构建工具。
