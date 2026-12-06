@@ -7,12 +7,15 @@ request or copies a production SSH credential to make it succeed.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import struct
+import stat
+import tempfile
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -131,6 +134,93 @@ def _write_pinned(path: Path, text: str) -> None:
     _protect_path(path)
 
 
+class HostPinError(ValueError):
+    """An existing server pin cannot be safely reused; never accept a new key."""
+
+
+def _read_host_pin(path: Path) -> bytes | None:
+    if path.is_symlink() or path.resolve() != path:
+        raise HostPinError("server pin must not be redirected")
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+        raise HostPinError("invalid server pin file")
+    return path.read_bytes()
+
+
+def _host_key_from_record(content: bytes) -> str:
+    """Read one concrete host entry, not markers, patterns or multiple pins."""
+    try:
+        lines = [line.strip() for line in content.decode("utf-8-sig").splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        if len(lines) != 1:
+            raise ValueError("expected exactly one server pin")
+        fields = lines[0].split()
+        if len(fields) < 3:
+            raise ValueError("incomplete server pin")
+        host = fields[0]
+        if not re.fullmatch(r"(?:\[[A-Za-z0-9][A-Za-z0-9.-]*\]:[0-9]{1,5}|[A-Za-z0-9][A-Za-z0-9.-]*)", host):
+            raise ValueError("not a concrete host entry")
+        if host.startswith("[") and not 1 <= int(host.rsplit(":", 1)[1]) <= 65535:
+            raise ValueError("invalid server port")
+        return public_key(" ".join(fields[1:3]))
+    except (UnicodeError, ValueError) as exc:
+        raise HostPinError("invalid or ambiguous server pin") from exc
+
+
+def _replace_host_pin(path: Path, content: bytes, *, expected: bytes | None) -> None:
+    """Protect and flush a replacement before publishing it; detect stale writes."""
+    if _read_host_pin(path) != expected:
+        raise HostPinError("server pin changed concurrently")
+    fd, temporary_name = tempfile.mkstemp(prefix=".known_hosts-", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _protect_path(temporary)
+        if _read_host_pin(path) != expected:
+            raise HostPinError("server pin changed concurrently")
+        if expected is None:
+            # Publish without ever overwriting a pin from a concurrent first run.
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _write_known_hosts(path: Path, text: str) -> bytes | None:
+    """Migrate a host/port only when the authenticated Ed25519 key is unchanged.
+
+    The caller has already checked HTTPS enrollment, local endpoint provenance,
+    and the returned device fingerprint. Hostnames are routing metadata, not the
+    pinned server identity. Keep the separate device .pub writer strict.
+    """
+    content = text.encode("ascii")
+    new_key = _host_key_from_record(content)
+    previous = _read_host_pin(path)
+    if previous is not None and _host_key_from_record(previous) != new_key:
+        raise HostPinError("server host key changed")
+    if previous != content:
+        _replace_host_pin(path, content, expected=previous)
+    return previous
+
+
+def _restore_host_pin(path: Path, previous: bytes | None, current: bytes) -> None:
+    if previous == current:
+        return
+    if previous is not None:
+        _replace_host_pin(path, previous, expected=current)
+    elif _read_host_pin(path) == current:
+        path.unlink()
+    else:
+        raise HostPinError("server pin changed concurrently")
+
+
 def _ssh_metadata(payload: Mapping[str, Any], expected_public: str) -> dict[str, Any]:
     ssh = payload.get("ssh")
     required = {"host", "port", "user", "host_key", "client_key_fingerprint", "remote_bind"}
@@ -157,12 +247,73 @@ def needs_automatic_enrollment(profile: DeviceProfile, config_path=None) -> bool
     """
     if any(not str(getattr(profile, name, "") or "").strip() for name in SSH_FIELDS):
         return True
+    return is_managed_enrollment(profile, config_path)
+
+
+def is_managed_enrollment(profile: DeviceProfile, config_path=None) -> bool:
+    """Recognize client-owned SSH identity without changing manual SSH setups."""
+    identity = str(getattr(profile, "ssh_identity_file", "") or "").strip()
+    if not identity:
+        return False
     expected = config_file(config_path).parent / "device-ssh" / "id_ed25519"
-    return Path(profile.ssh_identity_file).expanduser().resolve() == expected.resolve()
+    return Path(identity).expanduser().resolve() == expected.resolve()
+
+
+@contextmanager
+def _enrollment_lock(config_path):
+    """Reject concurrent GUI/CLI enrollment, including across processes.
+
+    Keep the lock file: unlinking it would let a new process lock a different
+    inode while an existing caller still owns the original lock.
+    """
+    from . import provisioning as p
+    descriptor = None
+    acquired = False
+    try:
+        try:
+            path = _key_directory(config_path) / ".enrollment.lock"
+            if path.is_symlink() or path.resolve() != path:
+                raise OSError("enrollment lock must not be redirected")
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            _protect_path(path)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except (OSError, ValueError) as exc:
+            raise p.ProvisioningError(
+                "另一客户端正在更新本机接入配置，或无法安全锁定配置；请稍后重试。"
+            ) from exc
+        yield
+    finally:
+        if descriptor is not None:
+            try:
+                if acquired:
+                    if os.name == "nt":
+                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
 
 
 def enroll_and_save(origin: str, endpoint_url: str, *, profile: DeviceProfile,
                     config_path=None, opener=None, timeout: float = 15.0) -> str:
+    # Reject unproven endpoints before even creating the lock directory.
+    from . import provisioning as p
+    p._validate_current_profile(p.normalize_origin(origin), endpoint_url, profile)
+    # Cover key creation, network response, pin update, profile save and rollback
+    # with the same OS-owned lock. Process termination automatically releases it.
+    with _enrollment_lock(config_path):
+        return _enroll_and_save_locked(origin, endpoint_url, profile=profile,
+                                      config_path=config_path, opener=opener, timeout=timeout)
+
+
+def _enroll_and_save_locked(origin: str, endpoint_url: str, *, profile: DeviceProfile,
+                            config_path=None, opener=None, timeout: float = 15.0) -> str:
     # Deferred import avoids changing the legacy provisioning API's public surface.
     from . import provisioning as p
     origin = p.normalize_origin(origin)
@@ -213,7 +364,13 @@ def enroll_and_save(origin: str, endpoint_url: str, *, profile: DeviceProfile,
         ssh = _ssh_metadata(payload, public)
         known = private.parent / "known_hosts"
         host = ssh["host"] if ssh["port"] == 22 else f"[{ssh['host']}]:{ssh['port']}"
-        _write_pinned(known, host + " " + ssh["host_key"] + "\n")
+        current_pin = (host + " " + ssh["host_key"] + "\n").encode("ascii")
+        previous_pin = _write_known_hosts(known, current_pin.decode("ascii"))
+    except HostPinError as exc:
+        raise p.ProvisioningError(
+            "服务器主机密钥与已信任记录不一致，或本机信任记录损坏；已阻止连接并保留原记录。"
+            "请联系管理员核验，不要删除设备密钥或关闭主机密钥校验。"
+        ) from exc
     except (ValueError, OSError) as exc:
         raise p.ProvisioningError("服务器自动接入响应无效、设备不匹配或主机密钥发生变化；未启动隧道。") from exc
     # The token and endpoint remain DPAPI protected by config.save(). The
@@ -227,5 +384,14 @@ def enroll_and_save(origin: str, endpoint_url: str, *, profile: DeviceProfile,
     except Exception:
         for name, value in old.items():
             setattr(profile, name, value)
+        # Two files cannot be committed together. Restore the prior pin when
+        # saving the profile fails; a crash in between is also safe to retry
+        # because both routing records pin the very same server key.
+        try:
+            _restore_host_pin(known, previous_pin, current_pin)
+        except (ValueError, OSError) as rollback_error:
+            raise p.ProvisioningError(
+                "保存接入配置失败，且信任记录未能恢复；未启动隧道，请重试或联系管理员。"
+            ) from rollback_error
         raise
     return endpoint

@@ -12,6 +12,7 @@ from .config import (
     ConfigError, config_file, load, load_successful_connection, remember_successful_connection,
 )
 from .kt_runtime import KTRuntime, KTRuntimeError
+from .enrollment import is_managed_enrollment
 from .ssh_tunnel import SSHTunnel, SSHTunnelError, validate_ssh_profile
 from .provisioning import (
     DEFAULT_ORIGIN,
@@ -574,13 +575,18 @@ class ClientGUI:
                     self._report_progress("原连接监测恢复失败，请重试连接")
 
     def _resume_saved_services(self) -> str:
-        """Restart an already enrolled device without re-registering it."""
+        """Refresh managed routes before SSH; preserve manual SSH startup."""
 
         self._report_progress("[1/3] 恢复本机 MCP 和 SSH 隧道")
         filename = config_file(self.config_path)
         if not filename.is_file():
             raise SupervisorError(RUNTIME_CONFIG_MISSING_MESSAGE)
         profile = load(filename)
+        if is_managed_enrollment(profile, self.config_path):
+            # The cached SSH host may have moved since the previous launch.
+            # Use the normal local-runtime/HTTPS enrollment flow BEFORE any
+            # SSH attempt, reusing this device's key and saved credentials.
+            return self._runtime_and_provision(profile.public_origin)
         self._pause_monitoring()
         supervisor = Supervisor(profile, filename.parent / "runtime")
         service_lock = getattr(self, "_service_lock", None)
