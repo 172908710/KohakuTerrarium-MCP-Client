@@ -121,6 +121,9 @@ def form_gui(monkeypatch):
     monkeypatch.setattr(gui, "TrayController", lambda *a, **k: object())
     monkeypatch.setattr(gui.ClientGUI, "_read_startup_state", staticmethod(lambda: False))
     monkeypatch.setattr(gui.ClientGUI, "_build", lambda self: None)
+    # These fixtures cover public-service startup, not background Studio I/O.
+    from kt_mcp_client.studio_auth_sync import StudioAutoAuthManager
+    monkeypatch.setattr(StudioAutoAuthManager, "start", lambda self: None)
     return root
 
 
@@ -271,8 +274,12 @@ def test_status_panel_is_above_fields_and_window_fits_content(monkeypatch):
             root.destroy()
         pytest.skip("Tk display unavailable")
     monkeypatch.setattr(gui.ClientGUI, "_read_startup_state", staticmethod(lambda: False))
+    from kt_mcp_client.studio_auth_sync import StudioAutoAuthManager
+    monkeypatch.setattr(StudioAutoAuthManager, "start", lambda self: None)
     try:
         value = gui.ClientGUI(root)
+        assert not hasattr(value, "studio_auth_button")
+        assert not any(isinstance(w, gui.tk.Toplevel) for w in root.winfo_children())
         root.deiconify()
         root.update()
         initial_height = root.winfo_height()

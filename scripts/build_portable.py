@@ -134,7 +134,7 @@ def distribution_files(root: Path):
     """Explicit source/runtime allowlist; never recursively zip the whole project."""
     directories = {"runtime", "tools", "src", "control", "server", "scripts", "tests"}
     files = {"launch.py", "Start-KT-MCP-Client.vbs", "Start-KT-MCP-Client.cmd", "Check-KT-MCP-Client.cmd",
-             "README_中文.md", "README_便携版.md", "THIRD-PARTY-NOTICES.md", "pytest.ini",
+             "README.md", "README_中文.md", "README_便携版.md", "STUDIO_API.md", "THIRD-PARTY-NOTICES.md", "pytest.ini",
              "requirements-runtime.txt", "requirements-runtime.lock.txt", "requirements-build.txt"}
     for name in sorted(files):
         p = root / name
@@ -152,7 +152,7 @@ def distribution_files(root: Path):
             if name in {"src", "server", "scripts", "tests"}:
                 if "backups" in rel.parts or (p.name.startswith(".env") and p.name != ".env.example"):
                     continue
-                if p.suffix.lower() not in {".py", ".md", ".txt", ".ini", ".example", ".conf"}:
+                if p.suffix.lower() not in {".py", ".cs", ".md", ".txt", ".ini", ".example", ".conf"}:
                     continue
             yield p
 
@@ -190,6 +190,8 @@ def main() -> None:
         if not (ROOT / "tools/openssh/ssh.exe").is_file():
             raise RuntimeError("Missing bundled SSH; finish building tools before packaging.")
     if not args.runtime_only:
+        from build_studio_webview import build as build_studio_helper
+        build_studio_helper()
         build_zip()
 
 

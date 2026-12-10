@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from kt_mcp_client.config import DeviceProfile
@@ -38,6 +39,9 @@ def test_studio_extension_environment_is_explicit(tmp_path):
     env = runtime._child_environment()
 
     assert env[STUDIO_CONTROL_CONFIG_ENV] == str(tmp_path / "control" / "control.json")
-    assert env["PYTHONPATH"] == str(Path(__file__).resolve().parents[1] / "control")
+    assert env["PYTHONPATH"].split(os.pathsep) == [
+        str(Path(__file__).resolve().parents[1] / "control"),
+        str(Path(__file__).resolve().parents[1] / "src"),
+    ]
     assert "KT_MCP_PROVISION_TOKEN" not in env
 

@@ -43,18 +43,25 @@ PRODUCTION_CONNECTION_PATH = Path(
 )
 INSTALLATION_ID_FILENAME = "installation_id"
 PROVISION_TIMEOUT = 15.0
-_PUBLIC_VERIFICATION_ATTEMPT_TIMEOUT = 8.0
+# One attempt performs four sequential MCP requests. Proxy/TUN paths can
+# legitimately take more than eight seconds for the complete exchange even
+# when every request succeeds; match the standalone verifier's default budget.
+_PUBLIC_VERIFICATION_ATTEMPT_TIMEOUT = PROVISION_TIMEOUT
 _PUBLIC_VERIFICATION_POLL_INTERVAL = 0.1
 _PUBLIC_VERIFICATION_TIME_EPSILON = 1e-9
 _RETRYABLE_PUBLIC_HTTP_STATUSES = frozenset({408, 502, 503, 504})
-# The independent profile mirrors the live formal MCP surface. Keep this
-# explicit so a missing Studio hook cannot be mistaken for successful public
-# enrollment merely because ``initialize`` returned 200.
+# The independent profile retains the formal MCP surface and adds the complete
+# pinned Studio control plane. Validate discovery too: missing extension modules
+# must not look ready merely because initialize returned 200.
 EXPECTED_PARITY_TOOLS = frozenset({
     "read", "write", "edit", "multi_edit", "glob", "grep", "tree", "bash", "python",
     "job_status", "job_wait", "job_cancel", "job_promote", "workspaces",
     "sessions_list", "session_read", "session_history_detail", "session_send",
     "session_message_read", "goals_list", "goal_get", "goal_update", "goal_transition",
+    "studio_operations", "studio_operation_schema", "studio_read", "studio_action",
+    "studio_action_receipt", "studio_secret", "studio_watch", "studio_terminal", "studio_memory_build", "studio_io",
+    "delegation_targets", "delegate", "delegation_send", "delegation_sessions",
+    "delegation_history", "delegation_close", "delegation_register",
 })
 # Keep the client-side response boundary small enough that a compromised or
 # misconfigured provisioning service cannot make the client buffer arbitrary
@@ -734,7 +741,7 @@ def wait_for_public_endpoint(
 
     ``timeout`` is a finite, non-negative total readiness budget. ``verify``
     defaults to :func:`verify_public_endpoint`, resolved at call time, and is
-    called with ``(endpoint_url, profile, timeout=min(8.0, remaining))``. An
+    called with ``(endpoint_url, profile, timeout=min(15.0, remaining))``. An
     injected verifier must honor that timeout and perform the full exchange.
 
     Only httpx transport errors and HTTP 408/502/503/504 are retried, either

@@ -448,6 +448,57 @@ def test_public_verification_requires_complete_mcp_exchange(
     assert len(clients) == 1 and clients[0].is_closed
 
 
+@pytest.mark.parametrize("sse", [False, True])
+@pytest.mark.parametrize("request_delay", [2.5, 3.0])
+def test_wait_allows_slow_complete_exchange_without_restarting(
+    monkeypatch, readiness_clock, public_profile, sse, request_delay,
+):
+    methods: list[str] = []
+    timeouts: list[float] = []
+
+    def handler(request):
+        methods.append(json.loads(request.content)["method"])
+        timeouts.append(request.extensions["timeout"]["read"])
+        readiness_clock.now += request_delay
+        return successful_public_response(request, sse=sse)
+
+    clients = install_public_transport(monkeypatch, handler)
+    assert wait_for_public_endpoint(
+        ENDPOINT, public_profile,
+        on_retry=lambda *args: pytest.fail("a slow valid exchange must not restart"),
+    ) == PUBLIC_EVIDENCE
+    assert methods == ["initialize", "notifications/initialized", "tools/list", "tools/call"]
+    assert timeouts == pytest.approx([15.0 - i * request_delay for i in range(4)])
+    assert readiness_clock.now == pytest.approx(4 * request_delay)
+    assert readiness_clock.waits == []
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+def test_wait_longer_attempts_still_share_total_readiness_budget(
+    monkeypatch, readiness_clock, public_profile,
+):
+    attempts: list[tuple[float, float]] = []
+    retries: list[tuple[int, str]] = []
+
+    def handler(request):
+        timeout = request.extensions["timeout"]["read"]
+        attempts.append((readiness_clock.now, timeout))
+        readiness_clock.now += timeout
+        raise httpx.ReadTimeout(ENDPOINT)
+
+    clients = install_public_transport(monkeypatch, handler)
+    with pytest.raises(ProvisioningUnavailable, match="超时.*ReadTimeout") as error:
+        wait_for_public_endpoint(
+            ENDPOINT, public_profile, on_retry=lambda *args: retries.append(args),
+        )
+    assert [start for start, timeout in attempts] == pytest.approx([0, 16, 33])
+    assert [timeout for start, timeout in attempts] == pytest.approx([15, 15, 12])
+    assert retries == [(1, "ReadTimeout"), (2, "ReadTimeout")]
+    assert readiness_clock.now == pytest.approx(45)
+    assert len(clients) == 3 and all(client.is_closed for client in clients)
+    assert TOKEN not in str(error.value) and ENDPOINT not in str(error.value)
+
+
 @pytest.mark.parametrize("status", [401, 403, 404, 408, 500, 502, 503, 504])
 def test_public_http_failure_reports_safe_status_and_keeps_cause(
     monkeypatch, readiness_clock, public_profile, status,
@@ -533,7 +584,7 @@ def test_late_terminal_failure_is_not_reclassified_as_retryable_timeout(
 
     def handler(request):
         attempts.append(request.extensions["timeout"]["read"])
-        # Expire the 8-second attempt, but leave total readiness time. The
+        # Expire the 15-second attempt, but leave total readiness time. The
         # terminal response must not be masked by a transport-like deadline.
         readiness_clock.now += request.extensions["timeout"]["read"] + 0.1
         if case == "auth":
@@ -546,7 +597,7 @@ def test_late_terminal_failure_is_not_reclassified_as_retryable_timeout(
             ENDPOINT, public_profile,
             on_retry=lambda *args: pytest.fail("late terminal response must not retry"),
         )
-    assert attempts == [8.0]
+    assert attempts == [15.0]
     assert readiness_clock.waits == []
     assert len(clients) == 1 and clients[0].is_closed
 
@@ -699,7 +750,7 @@ def test_wait_retries_transport_error_and_resolves_default_at_call_time(
         ENDPOINT, public_profile, on_retry=lambda *args: retries.append(args)
     ) is PUBLIC_EVIDENCE
     assert [(endpoint, profile) for endpoint, profile, timeout in attempts] == [(ENDPOINT, public_profile)] * 3
-    assert [timeout for endpoint, profile, timeout in attempts] == [8.0, 8.0, 8.0]
+    assert [timeout for endpoint, profile, timeout in attempts] == [15.0, 15.0, 15.0]
     assert retries == [(1, error_type.__name__), (2, error_type.__name__)]
     assert readiness_clock.now == pytest.approx(3.0)
     assert all(TOKEN not in reason and ENDPOINT not in reason for attempt, reason in retries)
@@ -741,7 +792,7 @@ def test_wait_does_not_retry_non_gateway_http_errors(
             ENDPOINT, public_profile, verify=verify,
             on_retry=lambda *args: pytest.fail("non-gateway errors must not retry"),
         )
-    assert attempts == [8.0] and readiness_clock.waits == []
+    assert attempts == [15.0] and readiness_clock.waits == []
     assert ENDPOINT not in str(error.value) and TOKEN not in str(error.value)
     assert error.value.__cause__ is failure
 
@@ -762,7 +813,7 @@ def test_wait_fails_closed_for_non_httpx_errors(readiness_clock, public_profile,
             ENDPOINT, public_profile, verify=verify,
             on_retry=lambda *args: pytest.fail("unclassified errors must not retry"),
         )
-    assert attempts == [8.0] and readiness_clock.waits == []
+    assert attempts == [15.0] and readiness_clock.waits == []
     if isinstance(failure, ProvisioningError):
         assert error.value is failure
     else:
@@ -800,7 +851,7 @@ def test_wait_deadline_caps_attempts_and_backoff(readiness_clock, public_profile
             on_retry=lambda *args: retries.append(args),
         )
     assert [start for start, timeout in attempts] == pytest.approx([0, 1.25, 3.5, 6.75, 10.0])
-    assert [timeout for start, timeout in attempts] == pytest.approx([8, 8, 7.5, 4.25, 1.0])
+    assert [timeout for start, timeout in attempts] == pytest.approx([11, 9.75, 7.5, 4.25, 1.0])
     assert retries == [(index, "ConnectTimeout") for index in range(1, 6)]
     assert readiness_clock.now == pytest.approx(11.0)
     assert all(0 < interval <= 0.1 for interval in readiness_clock.waits)
@@ -885,7 +936,7 @@ def test_wait_cancellation_during_backoff_uses_event_callable(
 
     with pytest.raises(PublicVerificationCancelled, match="取消"):
         wait_for_public_endpoint(ENDPOINT, public_profile, cancelled=stop.is_set, verify=verify)
-    assert attempts == [8.0]
+    assert attempts == [15.0]
     assert readiness_clock.waits == [0.1]
 
 

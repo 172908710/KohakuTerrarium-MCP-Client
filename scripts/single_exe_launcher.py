@@ -1,14 +1,16 @@
 """Small one-file launcher for the existing portable KT client.
 
-The embedded portable ZIP is extracted to a stable cache, never to PyInstaller's
-temporary ``_MEIPASS`` directory.  When the executable is placed beside the
-current project on this computer, the existing project root is reused so its
-DPAPI-protected profile, SSH key and verified endpoint remain unchanged.
+The portable ZIP is a Windows data resource, not an automatically extracted
+PyInstaller data file. Warm launches read a tiny version manifest and reuse the
+stable cache; only install/upgrade/repair maps and verifies the large resource.
+When placed beside an existing portable project, that project's data is reused.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import io
 from contextlib import contextmanager
 import json
 import os
@@ -25,6 +27,9 @@ import zipfile
 
 
 PAYLOAD_NAME = "KohakuTerrarium-MCP-Client-Windows-x64-portable.zip"
+PAYLOAD_MANIFEST = "portable-payload.json"
+PAYLOAD_RESOURCE_TYPE = 10  # RT_RCDATA: not extracted by the one-file bootloader
+PAYLOAD_RESOURCE_ID = 101
 MARKER_NAME = ".single-exe-payload-sha256"
 APP_DIR_NAME = "KohakuTerrarium-MCP-Client"
 # Only program components are replaceable. Per-device state and arbitrary user
@@ -32,7 +37,7 @@ APP_DIR_NAME = "KohakuTerrarium-MCP-Client"
 PROGRAM_COMPONENTS = frozenset({
     "runtime", "tools", "src", "control", "server", "scripts", "tests",
     "launch.py", "Start-KT-MCP-Client.vbs", "Start-KT-MCP-Client.cmd",
-    "Check-KT-MCP-Client.cmd", "README.md", "README_中文.md", "README_便携版.md",
+    "Check-KT-MCP-Client.cmd", "README.md", "README_中文.md", "README_便携版.md", "STUDIO_API.md",
     "THIRD-PARTY-NOTICES.md", "pytest.ini", "requirements-runtime.txt",
     "requirements-runtime.lock.txt", "requirements-build.txt",
 })
@@ -40,7 +45,13 @@ REQUIRED_PROGRAM_FILES = (
     "launch.py", "runtime/python.exe", "runtime/pythonw.exe",
     "runtime/python314._pth", "runtime/Lib/os.py",
     "src/kt_mcp_client/portable.py", "src/kt_mcp_client/gui.py",
-    "tools/openssh/ssh.exe",
+    "src/kt_mcp_client/studio_auth.py", "src/kt_mcp_client/studio_auth_gui.py",
+    "src/kt_mcp_client/studio_auto_auth.py", "src/kt_mcp_client/studio_auth_sync.py",
+    "control/studio_control.py", "control/mcp_extension.py", "control/studio_full.py",
+    "control/studio_api_contract.json", "control/studio_secret_vault.py",
+    "control/studio_streams.py", "control/studio_io.py", "control/studio_delegation.py",
+    "tools/openssh/ssh.exe", "tools/studio-webview/StudioWebViewAuth.exe",
+    "tools/studio-webview/Microsoft.Web.WebView2.Core.dll", "tools/studio-webview/WebView2Loader.dll",
 )
 
 
@@ -50,6 +61,137 @@ def _payload_path() -> Path:
     if not candidate.is_file():
         raise RuntimeError("embedded portable payload is missing")
     return candidate
+
+
+def _payload_manifest() -> dict | None:
+    """Read only tiny build metadata on a warm launch, never the portable ZIP.
+
+    The digest is a consistency/version identifier, not publisher authentication.
+    New frozen builds require their manifest; source-level fixtures use a Path.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    manifest = Path(sys._MEIPASS) / "payload" / PAYLOAD_MANIFEST
+    try:
+        if manifest.stat().st_size > 4096:
+            raise ValueError("oversized manifest")
+        value = json.loads(manifest.read_text(encoding="utf-8"))
+        if (not isinstance(value, dict) or value.get("version") != 1
+            or value.get("storage") != "pe-resource"
+            or value.get("resource_type") != PAYLOAD_RESOURCE_TYPE
+            or value.get("resource_id") != PAYLOAD_RESOURCE_ID
+            or type(value.get("size")) is not int or not 0 < value["size"] <= 0xFFFFFFFF
+            or not isinstance(value.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])):
+            raise ValueError("invalid manifest")
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError("内嵌程序包元数据损坏；未修改本机配置。") from exc
+    return value
+
+
+class _ResourceReader(io.RawIOBase):
+    """Seekable, bounded view of a mapped Windows resource; no 200 MB copy."""
+
+    def __init__(self, address: int, size: int, release) -> None:
+        super().__init__()
+        self._address = address
+        self._size = size
+        self._position = 0
+        self._release = release
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        self._checkClosed()
+        return self._position
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        self._checkClosed()
+        if whence == os.SEEK_CUR:
+            offset += self._position
+        elif whence == os.SEEK_END:
+            offset += self._size
+        elif whence != os.SEEK_SET:
+            raise ValueError("invalid seek mode")
+        if offset < 0:
+            raise ValueError("negative seek")
+        self._position = offset
+        return offset
+
+    def read(self, size: int = -1) -> bytes:
+        self._checkClosed()
+        remaining = max(0, self._size - self._position)
+        count = remaining if size is None or size < 0 else min(size, remaining)
+        if not count:
+            return b""
+        result = ctypes.string_at(self._address + self._position, count)
+        self._position += count
+        return result
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._release()
+            finally:
+                super().close()
+
+
+def _open_resource_payload(expected_size: int) -> _ResourceReader:
+    """Map resources as data only; never execute code or read the whole image."""
+    if os.name != "nt":
+        raise RuntimeError("Windows resource payload requires Windows")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+    kernel.LoadLibraryExW.restype = ctypes.c_void_p
+    kernel.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    kernel.FindResourceW.restype = ctypes.c_void_p
+    kernel.SizeofResource.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel.SizeofResource.restype = ctypes.c_uint32
+    kernel.LoadResource.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel.LoadResource.restype = ctypes.c_void_p
+    kernel.LockResource.argtypes = [ctypes.c_void_p]
+    kernel.LockResource.restype = ctypes.c_void_p
+    kernel.FreeLibrary.argtypes = [ctypes.c_void_p]
+    kernel.FreeLibrary.restype = ctypes.c_int
+    # LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE denies concurrent writers and does
+    # not load imports or execute an entry point. The view lives through unzip.
+    module = kernel.LoadLibraryExW(str(Path(sys.executable).resolve()), None, 0x20)
+    if not module:
+        raise RuntimeError("无法读取内嵌程序包；未修改本机配置。")
+    try:
+        resource = kernel.FindResourceW(module, PAYLOAD_RESOURCE_ID, PAYLOAD_RESOURCE_TYPE)
+        if not resource or kernel.SizeofResource(module, resource) != expected_size:
+            raise RuntimeError("内嵌程序包大小不一致；未修改本机配置。")
+        loaded = kernel.LoadResource(module, resource)
+        address = kernel.LockResource(loaded) if loaded else None
+        if not address:
+            raise RuntimeError("内嵌程序包无法映射；未修改本机配置。")
+        return _ResourceReader(address, expected_size, lambda: kernel.FreeLibrary(module))
+    except BaseException:
+        kernel.FreeLibrary(module)
+        raise
+
+
+@contextmanager
+def _verified_payload(manifest: dict | None, legacy_path: Path | None):
+    """Hash then unzip the same open view, only for install/upgrade/repair."""
+    stream = (_open_resource_payload(manifest["size"]) if manifest is not None
+              else legacy_path.open("rb"))
+    with stream:
+        if manifest is not None:
+            digest = hashlib.sha256()
+            count = 0
+            while block := stream.read(1024 * 1024):
+                digest.update(block)
+                count += len(block)
+            if count != manifest["size"] or digest.hexdigest() != manifest["sha256"]:
+                raise RuntimeError("内嵌程序包校验失败；未修改本机配置。")
+            stream.seek(0)
+        yield stream
 
 
 def _current_project_candidates() -> list[Path]:
@@ -198,7 +340,7 @@ def _write_marker(path: Path, digest: str) -> None:
             pass
 
 
-def _safe_extract(payload: Path, stage: Path) -> Path:
+def _safe_extract(payload, stage: Path) -> Path:
     # Validate the WHOLE archive before writing anything. Credentials never even
     # enter staging, and Windows path/ADS aliases cannot evade the allowlist.
     with zipfile.ZipFile(payload) as archive:
@@ -394,8 +536,9 @@ def _upgrade_program(target: Path, source: Path, digest: str) -> None:
 
 
 def _install_payload() -> Path:
-    payload = _payload_path()
-    digest = _payload_digest(payload)
+    manifest = _payload_manifest()
+    payload = _payload_path() if manifest is None else None
+    digest = _payload_digest(payload) if manifest is None else manifest["sha256"]
     target = _cache_root()
     target.parent.mkdir(parents=True, exist_ok=True)
     with _payload_install_lock(target):
@@ -407,7 +550,8 @@ def _install_payload() -> Path:
         _require_stopped_cache(target)
         stage = Path(tempfile.mkdtemp(prefix="kt-single-exe-", dir=str(target.parent)))
         try:
-            source = _safe_extract(payload, stage)
+            with _verified_payload(manifest, payload) as archive:
+                source = _safe_extract(archive, stage)
             _upgrade_program(target, source, digest)
             return target
         finally:

@@ -165,6 +165,27 @@ def test_archive_excludes_user_data_and_real_env(tmp_path):
     assert files == {"server/.env.example", "src/app.py", "launch.py"}
 
 
+def test_full_control_distribution_and_installer_allowlists_agree(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("full_portable_builder", root / "scripts/build_portable.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    spec = importlib.util.spec_from_file_location("full_portable_launcher", root / "scripts/single_exe_launcher.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    required = {"STUDIO_API.md", "README.md", "control/studio_full.py", "control/studio_api_contract.json",
+                "control/studio_io.py", "control/studio_streams.py", "control/studio_delegation.py",
+                "control/studio_secret_vault.py"}
+    for relative in required | {"data/control/studio-secrets.json", "data/control/studio-auth.json", "data/control/receipts.sqlite3"}:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("synthetic fixture", encoding="utf-8")
+    distribution = {p.relative_to(tmp_path).as_posix() for p in builder.distribution_files(tmp_path)}
+    assert distribution == required
+    assert all(relative.split("/", 1)[0] in launcher.PROGRAM_COMPONENTS for relative in distribution)
+    assert required - {"STUDIO_API.md", "README.md"} <= set(launcher.REQUIRED_PROGRAM_FILES)
+
+
 def test_gui_instance_is_claimed_before_portable_initialization(bundle, monkeypatch):
     calls = []
 

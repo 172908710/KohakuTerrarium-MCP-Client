@@ -58,7 +58,8 @@ DEFAULT_TOOLS = (
 )
 BUILTIN_TOOL_NAMES = frozenset({"read", "write", "edit", "multi_edit", "glob", "grep", "tree", "bash", "python"})
 _CONNECTION_RELATIVE = Path("mcp-serve") / "endpoint" / "connection.json"
-_STUDIO_CONTROL_FILES = ("sitecustomize.py", "mcp_extension.py", "studio_control.py")
+_STUDIO_CONTROL_FILES = ("sitecustomize.py", "mcp_extension.py", "studio_control.py", "studio_full.py",
+                         "studio_api_contract.json", "studio_secret_vault.py", "studio_streams.py", "studio_io.py", "studio_delegation.py")
 _STUDIO_CONTROL_CONFIG_NAME = "control.json"
 
 
@@ -467,8 +468,9 @@ class KTRuntime:
         config_path = self._ensure_studio_control_config()
         # Do not append arbitrary shell PYTHONPATH entries: the extension is a
         # bundled project file and must not be replaced by another directory.
+        source_paths = [self.studio_control_source, Path(__file__).resolve().parents[1]]
         return child_environment(
-            python_path=str(self.studio_control_source),
+            python_path=os.pathsep.join(str(path) for path in source_paths),
             studio_control_config=str(config_path),
         )
 

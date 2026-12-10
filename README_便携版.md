@@ -16,12 +16,31 @@
 
 同一配置目录只运行一个客户端：再次双击会唤回已有窗口，不会重复启动本机 MCP；开机自启发现已有实例时保持静默。不同配置目录可以分别运行。
 
+## Studio 自动连接
+
+保持原来的简洁三行界面：没有额外授权按钮，不弹授权窗口，不需要填写或复制 Cookie/token。保持本机桌面 Studio 打开，客户端默认在后台通过 **Windows WebView2 官方共享会话接口**连接当前 Windows 用户的 Studio。
+
+后台组件不显示窗口、不加载网页、不运行脚本，也不读取/解密/复制 Cookie 数据库；只匹配 Studio 固定专用目录、正在运行的浏览器进程与 Default profile，然后取得本机 `127.0.0.1:8001` 的 `kt_launch`。不读取 Chrome/Edge 的其他登录态，不关闭 Studio 鉴权。WebView2 自身可能正常维护 profile/cache 元数据。
+
+只读验证成功后以 Windows 当前用户 DPAPI 加密保存到 `data/control/studio-auth.json`，与公网 key、profile 分开。GUI/托盘运行时每 30 秒检测，Studio 重启导致登录态失效后会尝试自动更新，不会自动重发失败消息。显式设置 `data/control/studio-auto-auth.json` 的 `enabled: false` 可保留退出自动同步的选择。
+
+此 MCP 可使用 Studio 业务 API，包括账号、包、会话和目标管理；请只把 MCP 地址交给可信客户端。Studio 未打开或系统环境不兼容时不会冒充连接成功，也不影响文件工具。公网 MCP 就绪不代表 Studio 已通过验证。关闭同步或忘记本机凭据不撤销 Studio 服务端会话。
+
+## Studio API 与权限
+
+随包静态契约固定为原生 Studio `2.2.1.dev20261102`，API metadata 版本为 `1.5.0`。覆盖 379 个业务 HTTP 操作、326 条路径、16 类，含 199 个 GET 和 180 个非 GET；完整 OpenAPI 的另 3 个操作是健康、就绪及前端 SPA 兜底，不包含在业务工具中。原始前端/UI 资源不随此扩展提供，未来原生版本不会自动导入。
+
+使用六个分组工具 `studio_operations`、`studio_operation_schema`、`studio_read`、`studio_action`、`studio_action_receipt`、`studio_secret` 查目录、查 schema、执行和查收据，不为每条 HTTP 路由增加 GUI。实际变更前先 dry run，使用稳定操作 ID 与 request ID；结果不确定时不自动重放。敏感字段使用本地当前用户 DPAPI secret 引用，绝不把明文凭据发到聊天。另提供有界 WebSocket 观察、双向 chat/UI 回复、终端和 memory build；本地委派须显式注册配置并单独提供模型凭据，不复制原生配置中的凭据。详见 [STUDIO_API.md](STUDIO_API.md)。
+
+完整 MCP URL 授予当前用户范围内的文件读写、shell 和 Studio 控制能力；它不是 OS 管理员提权，也不绕过原生鉴权。凭据轮换可能使其他客户端断连；删除本机 secret 不等于服务端撤销。契约和 mock 测试不能证明所有变更都已在真实服务执行。
+
 ## 随包内容
 
 - `runtime/`：完整的独立 CPython 3.14.0、Tcl/Tk、KT 2.1.5 及其安装依赖。不是引用 C 盘 Python 的 venv。
 - `tools/openssh/`：官方 Win32-OpenSSH 的客户端、所需 DLL 和许可证；不安装 SSH 服务。确切版本为 `10.0.0.0p2-Preview`，来源及 SHA256 在 `source.json`。
 - `src/`：客户端源码，包括首次启动初始化逻辑。
-- `control/`：独立 Studio 工具扩展源码；不会引用生产 Bridge 的 control 目录或收据库。
+- `control/`：独立 Studio 扩展及固定版本 `studio_api_contract.json`；不会引用生产 Bridge 的 control 目录或收据库。
+- `STUDIO_API.md`：分组 API、流式工具、委派和授权边界说明。
 - `server/`：独立 provisioning 服务源码及 Nginx、systemd、SSH 配置示例；不会自动部署到 VPS。
 - `scripts/build_portable.py`：可重复执行的打包逻辑。
 - `requirements-runtime.lock.txt`、`runtime/bundle-manifest.json`：本次运行依赖快照。
@@ -38,14 +57,16 @@
     last-successful-connection.json  上次成功的 origin 与 DPAPI 加密 key
     portable-location.json    安装位置标记，不是 endpoint proof
     tools.yaml                点击启动后由客户端生成
+    control/studio-auth.json  后台保存的 Studio 登录态，仅当前 Windows 用户 DPAPI 加密
+    control/studio-secrets.json  显式导入的 DPAPI secret 引用库（如需）
     kt-home/                  独立 KT 配置和 endpoint 状态
     runtime/                  独立进程记录、日志
   workspace/                  无正式注册表时的回退工作区
 ```
 
-首次初始化会读取当前电脑可用的正式工作区注册表，并动态发现本机可用盘符根目录（例如 C:\、D:\、E:\）；这些根目录覆盖其下的全部子目录。没有可用注册表时仍保留包内 `workspace/` 作为 `localpc` 回退。目录只写入本机 profile，不在 GUI 中展示，也不会把其它电脑的目录写死。独立 `tools/list` 与正式版实测都是 23 个工具：9 个文件/命令工具、4 个任务工具、`workspaces` 和 9 个 Studio 工具。Studio 收据保存在本机独立 `data/control/receipts.sqlite3`，不会复用生产收据库。
+首次初始化会读取当前电脑可用的正式工作区注册表，并动态发现本机可用盘符根目录（例如 C:\、D:\、E:\）；这些根目录覆盖其下的全部子目录。没有可用注册表时仍保留包内 `workspace/` 作为 `localpc` 回退。目录只写入本机 profile，不在 GUI 中展示，也不会把其它电脑的目录写死。既有文件/命令、任务、工作区及会话/目标工具保留，并增加分组 Studio API、流式与委派工具；实际工具列表以当前 `tools/list` 为准。Studio 收据保存在本机独立 `data/control/receipts.sqlite3`，不会复用生产收据库。
 
-因此，当前机的独立公网 URL 具备正式版同等文件权限，包括 C:\、D:\ 的读写以及 bash/python。不要把 URL 交给不受信任的客户端；独立端仍使用自己的 endpoint secret、SSH 私钥、8865/18766，生产 8765/18765 和生产 Bridge 不变。
+因此，当前机的独立公网 URL 具备当前用户范围的文件权限，包括已注册的本地/网络工作区读写以及 bash/python；实际目录以 `workspaces` 和本机 profile 为准。不要把 URL 交给不受信任的客户端；独立端仍使用自己的 endpoint secret、SSH 私钥、8865/18766，生产 8765/18765 和生产 Bridge 不变。
 
 默认本地端口 `8865`、预留远端端口 `18766`，不使用原生产的 `8765/18765`。远端端口尚未配置/授权时，不代表可以连接。
 
@@ -65,7 +86,7 @@
 
 GUI 要求输入本机获授权的 HTTPS origin 和对应验证 key；验证 key 仅以 DPAPI 保护形式保存。按钮会在注册后使用独立设备 SSH 反向隧道，并实际执行公网 MCP `initialize`、`tools/list` 和默认工作区无害 `tree` 只读调用；只有这些步骤全部成功才显示地址。没有服务器、origin、验证 key、隧道或公网路由时，界面会报告具体失败，不会显示虚假的成功地址。`--provision` 使用同一套门禁；`--status`/`--start`/`--stop` 仍可单独管理生命周期。
 
-GUI 启动 SSH 后会等待公网就绪（最多 45 秒），针对暂时断连和 HTTP 408/502/503/504 有限重试，不重复注册；每次都必须完整通过 MCP 握手、工具列表和只读调用。手动启动及开机静默恢复都会持续监测 SSH；`auto_reconnect=true` 时，隧道断开后自动重建，无需再次点按钮。认证/语义错误不会重试，退出会取消等待并停止监测。
+GUI 启动 SSH 后会等待公网就绪（最多 45 秒），针对暂时断连和 HTTP 408/502/503/504 有限重试，不重复注册；每次完整验证最多 15 秒且不超过剩余总预算，避免较慢的代理/TUN 路径因原先的 8 秒限制误报超时；每次都必须完整通过 MCP 握手、工具列表和只读调用。手动启动及开机静默恢复都会持续监测 SSH；`auto_reconnect=true` 时，隧道断开后自动重建，无需再次点按钮。认证/语义错误不会重试，退出会取消等待并停止监测。
 
 勾选“开机自动启动（登录后后台运行）”后，当前 Windows 用户登录时会静默启动客户端，并在已有 origin 和独立设备配置时自动恢复本机 MCP；不会在每次登录时重复注册设备。窗口右上角 `X` 只会隐藏到任务栏通知区域；托盘右键“退出并停止本地 MCP”会停止独立 KT 和 SSH 隧道。开机自启只写入当前用户的 HKCU Run 项，不保存 token、私钥或 endpoint secret。
 
@@ -107,9 +128,13 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\build_single_exe.py --output "D:\Desktop\magpie-windows-amd64.exe"
 ```
 
-生成的 EXE 是一个自解压启动器：它把已验证的便携包释放到稳定缓存后，继续调用原有 `runtime/pythonw.exe`，不会把 KT 或 SSH 逻辑重写一遍。若 EXE 放在本项目目录旁边，会优先复用现有 `data/`、DPAPI token、SSH 私钥和已验证地址；否则会在本机缓存中初始化一份新的 profile，不能自动继承另一台电脑的凭据。不要把 `data/` 打进 EXE 或分发包。
+生成的 EXE 是一个自解压启动器，沿用同一简洁界面，不增加授权窗口：它把已验证的便携包释放到稳定缓存后，继续调用原有 `runtime/pythonw.exe`，不会把 KT 或 SSH 逻辑重写一遍。若 EXE 放在本项目目录旁边，会优先复用现有 `data/`、DPAPI token、SSH 私钥和已验证地址；否则会在本机缓存中初始化一份新的 profile，不能自动继承另一台电脑的凭据。不要把 `data/` 打进 EXE 或分发包。
 
 如果目标文件正在被旧版 tray 进程占用，请先退出旧进程，再执行覆盖；构建脚本不会强杀或覆盖正在使用的文件。
+
+单文件启动器把大 ZIP 放在 Windows 数据资源中，不再每次先释放到 PyInstaller 临时目录。同版本缓存完整时只读小型版本元数据并启动缓存运行环境，不重复解包或计算大 ZIP 的哈希；首次安装、修复和升级仍完整校验 SHA256，再按允许列表解包，保留升级回滚与运行中拒绝覆盖机制，不改 `data/`、设备私钥或工作区。首次释放和 Windows 安全扫描仍可能较慢。任务管理器短暂出现同名两个 EXE 是启动器的父子进程，不代表两份 MCP。此优化只针对打开程序，不会省略公网验证。
+
+升级时请先从托盘选择“退出并停止本地 MCP”，不能只点 `X`；用新版文件名启动后，如需自启，请取消再重新勾选自启以更新入口，避免旧 EXE 在下次登录时覆盖回旧程序。
 
 此包针对 Windows x64；未宣称已在没有 Python 的全新 Windows 虚拟机上完成验收。干净 ZIP 的换目录运行测试与本机隔离验证，不替代跨机器、公网端到端或签名安装包验证。
 

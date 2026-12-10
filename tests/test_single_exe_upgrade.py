@@ -25,8 +25,8 @@ def snapshot(root):
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-@pytest.fixture
-def installation(tmp_path, monkeypatch):
+@pytest.fixture(params=["legacy", "resource"])
+def installation(tmp_path, monkeypatch, request):
     launcher = module()
     target = tmp_path / "新客户 with spaces" / "app"
     target.mkdir(parents=True)
@@ -41,6 +41,9 @@ def installation(tmp_path, monkeypatch):
         "data/device-ssh/device_ed25519": b"synthetic-private-key-do-not-replace",
         "data/device-ssh/known_hosts": b"synthetic-pinned-host-key",
         "data/kt-home/endpoint.json": b"synthetic-endpoint-state",
+        "data/control/studio-auth.json": b'{"version":1,"protected":"dpapi:synthetic-not-real"}',
+        "data/control/studio-auto-auth.json": b'{"version":1,"enabled":false,"scope":"studio-webview-localhost-kt_launch-only"}',
+        "data/control/receipts.sqlite3": b"synthetic-existing-receipts-not-program-data",
         "workspace/customer.txt": b"customer-work",
         "notes.txt": b"not-program-data",
     }
@@ -57,6 +60,12 @@ def installation(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "_cache_root", lambda: target)
     monkeypatch.setattr(launcher, "_payload_path", lambda: payload)
     monkeypatch.setattr(launcher, "_cache_process_ids", lambda path: [])
+    if request.param == "resource":
+        import io
+        monkeypatch.setattr(launcher, "_payload_manifest", lambda: {
+            "sha256": launcher._payload_digest(payload), "size": payload.stat().st_size,
+        })
+        monkeypatch.setattr(launcher, "_open_resource_payload", lambda size: io.BytesIO(payload.read_bytes()))
     return launcher, target, payload, state
 
 
@@ -217,6 +226,64 @@ def test_blank_cache_initializes_without_inheriting_other_device_state(installat
     assert launcher._install_payload() == new_target
     assert not (new_target / "data").exists()
     assert (target / "data/profile.json").exists()
+
+
+def test_warm_resource_launch_never_opens_or_hashes_payload(installation, monkeypatch):
+    launcher, target, payload, _ = installation
+    launcher._install_payload()
+    digest = launcher._payload_digest(payload)
+    monkeypatch.setattr(launcher, "_payload_manifest", lambda: {
+        "sha256": digest, "size": payload.stat().st_size,
+    })
+    monkeypatch.setattr(launcher, "_payload_path", lambda: pytest.fail("warm resource launch must not open ZIP"))
+    monkeypatch.setattr(launcher, "_payload_digest", lambda p: pytest.fail("warm launch must not hash ZIP"))
+    monkeypatch.setattr(launcher, "_open_resource_payload", lambda n: pytest.fail("warm launch must not map ZIP"))
+    monkeypatch.setattr(launcher, "_cache_process_ids", lambda p: pytest.fail("same version may already run"))
+    assert launcher._install_payload() == target
+
+
+def test_corrupt_resource_is_rejected_before_program_or_data_changes(installation, monkeypatch):
+    import io
+    launcher, target, payload, _ = installation
+    before = snapshot(target)
+    digest = launcher._payload_digest(payload)
+    raw = payload.read_bytes()
+    monkeypatch.setattr(launcher, "_payload_manifest", lambda: {"sha256": digest, "size": len(raw)})
+    streams = []
+
+    def open_corrupt(size):
+        stream = io.BytesIO(b"corrupt" + raw[7:])
+        streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(launcher, "_open_resource_payload", open_corrupt)
+    with pytest.raises(RuntimeError, match="校验失败"):
+        launcher._install_payload()
+    assert snapshot(target) == before
+    assert not list(target.parent.glob(".app.program-backup-*"))
+    assert not list(target.parent.glob("kt-single-exe-*"))
+    assert streams[0].closed
+
+
+def test_resource_view_closes_before_program_swap(installation, monkeypatch):
+    import io
+    launcher, target, payload, _ = installation
+    raw = payload.read_bytes()
+    digest = launcher._payload_digest(payload)
+    stream = io.BytesIO(raw)
+    monkeypatch.setattr(launcher, "_payload_manifest", lambda: {"sha256": digest, "size": len(raw)})
+    monkeypatch.setattr(launcher, "_open_resource_payload", lambda size: stream)
+    original = launcher._upgrade_program
+    seen = []
+
+    def upgrade(*args):
+        assert stream.closed
+        seen.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(launcher, "_upgrade_program", upgrade)
+    assert launcher._install_payload() == target
+    assert seen == [True]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process inspection")

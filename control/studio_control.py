@@ -20,6 +20,11 @@ import httpx
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from websockets.asyncio.client import connect
 
+from kt_mcp_client.studio_auth import (
+    StudioAuthError, auth_failure_message, load_credentials,
+    validate_studio_http_path, validate_studio_websocket,
+)
+
 API_BASE = "http://127.0.0.1:8001"
 # Historical fixture identities only; never authorization rules or tool defaults.
 PNG_CONVERSATION = "4060a541-e41a-42e5-9035-f74240489417"
@@ -39,6 +44,7 @@ TERMINAL_STATUSES = {"completed", "failed", "cancelled", "retired"}
 SECRET_KEYS = {
     "password", "passwd", "api_key", "apikey", "access_token", "refresh_token",
     "authorization", "cookie", "credentials", "secret", "client_secret",
+    "kt_launch", "kt_session", "bearer_token",
     "config_snapshot", "config", "meta",
 }
 
@@ -56,6 +62,20 @@ def _json(value) -> str:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _scrub_secrets(value, secrets):
+    """Remove this call's credentials even if echoed inside successful data."""
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "[redacted]")
+        return value
+    if isinstance(value, dict):
+        return {_scrub_secrets(key, secrets): _scrub_secrets(item, secrets)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_secrets(item, secrets) for item in value]
+    return value
 
 
 def _redact(value):
@@ -228,6 +248,13 @@ def _validate(value, schema: dict, path="arguments"):
             _validate(item, schema.get("items", {}), f"{path}[{index}]")
 
 
+class _LocalStudioConnect(connect):
+    """Never follow a WS redirect, even to another path on localhost."""
+
+    def process_redirect(self, exc):
+        return exc
+
+
 class StudioControl:
     def __init__(self, config_path: Path):
         self.config_path = Path(config_path).resolve()
@@ -303,6 +330,11 @@ class StudioControl:
                 async with self._client() as client:
                     data = await getattr(self, "_" + name)(client, args)
             return self._result(data)
+        except StudioAuthError:
+            return self._result({"error": {
+                "code": "studio_auth_invalid",
+                "message": "Studio 本机登录态暂不可用；请保持 Studio 打开，客户端会后台自动检测。",
+            }}, error=True)
         except ControlError as exc:
             return self._result({"error": exc.data}, error=True)
         except (ValueError, TypeError, UnicodeError):
@@ -318,28 +350,44 @@ class StudioControl:
                               structuredContent=data, isError=error)
 
     def _client(self):
-        return httpx.AsyncClient(base_url=API_BASE, trust_env=False,
-                                 follow_redirects=False, timeout=15.0)
+        # Reload at call entry so explicit authorization/forgetting takes effect
+        # without restarting KT. Keep one immutable header snapshot for this
+        # entire call, including any chat WebSocket handshake.
+        credentials = load_credentials(self.config_path.parent / "studio-auth.json")
+        client = httpx.AsyncClient(base_url=API_BASE, headers=credentials.headers(), trust_env=False,
+                                   follow_redirects=False, timeout=15.0)
+        client._studio_secret_values = tuple(secret for secret in (
+            credentials.launch_cookie, credentials.session_cookie, credentials.bearer_token) if secret)
+        return client
 
-    def _connect(self, url: str):
-        return connect(url, proxy=None, max_size=16 * 1024 * 1024,
-                       open_timeout=10, close_timeout=2)
+    def _connect(self, url: str, client):
+        validate_studio_websocket(url)
+        headers = {name: client.headers[name] for name in ("Cookie", "Authorization")
+                   if name in client.headers}
+        import logging
+        logger = logging.getLogger("kt_mcp_client.private_studio_websocket")
+        # websockets DEBUG dumps handshake headers; never log local credentials.
+        logger.disabled = True
+        return _LocalStudioConnect(url, proxy=None, max_size=16 * 1024 * 1024,
+                                   additional_headers=headers, origin=API_BASE, logger=logger,
+                                   open_timeout=10, close_timeout=2)
 
     async def _http(self, client, method, path, **kwargs):
+        validate_studio_http_path(path)
         response = await client.request(method, path, **kwargs)
+        if response.status_code in (401, 403):
+            raise ControlError("studio_auth_required", auth_failure_message(
+                launch_gate=response.status_code == 401 and response.text.strip() == "launch token required"),
+                http_status=response.status_code)
         if not 200 <= response.status_code < 300:
+            # Never forward native bodies once credentials may be present:
+            # native/proxy errors can echo request headers, cookies or tokens.
             details = {}
             try:
                 body = response.json()
-                # Native auth/CAS codes and human-readable detail, not raw headers/body.
-                for key in ("code", "error", "detail", "message", "current_revision",
-                            "expected_revision"):
-                    if isinstance(body, dict) and key in body:
-                        value = _redact(body[key])
-                        text = _json(value)
-                        text = re.sub(r'(?i)(bearer\s+|(?:token|password|api_key)[=:]\s*)[^\s",]+',
-                                      r'\1[redacted]', text)
-                        details[key] = json.loads(text) if len(text) <= 2048 else "[omitted]"
+                for key in ("current_revision", "expected_revision"):
+                    if isinstance(body, dict) and type(body.get(key)) is int:
+                        details[key] = body[key]
             except (ValueError, TypeError):
                 pass
             raise ControlError("native_http_error", "Native Studio request denied or failed",
@@ -350,7 +398,7 @@ class StudioControl:
             raise ControlError("native_protocol_error", "Invalid native JSON response") from exc
         if not isinstance(result, (dict, list)):
             raise ControlError("native_protocol_error", "Unexpected native response")
-        return result
+        return _scrub_secrets(result, getattr(client, "_studio_secret_values", ()))
 
     def _db(self):
         db = sqlite3.connect(self.db_path, timeout=5.0)
@@ -701,7 +749,7 @@ class StudioControl:
                 target = await self._target(client, row, target["name"])
                 context.update(identity=self._identity(row, target), resumed=True)
             url = f"ws://127.0.0.1:8001/ws/sessions/{_segment(row['runtime_id'])}/creatures/{_segment(target['creature_id'])}/chat"
-            async with self._connect(url) as ws:
+            async with self._connect(url, client) as ws:
                 # Capture the baseline after connection, immediately before this input.
                 history = await self._history(client, row, target, limit=1)
                 hp = history["history_page"]
@@ -733,9 +781,12 @@ class StudioControl:
             # A close failure must not erase a received acknowledgement.
             if ack is None:
                 state = "uncertain" if attempted or resume_attempted else "rejected"
+                response = getattr(exc, "response", None)
+                denied = getattr(response, "status_code", None) in (401, 403)
                 error = exc.data if isinstance(exc, ControlError) else {
-                    "code": "ack_unknown" if attempted else "connect_failed",
-                    "message": "Delivery uncertain; never retry this request_id" if attempted else "Input was not sent"}
+                    "code": "studio_auth_required" if denied else ("ack_unknown" if attempted else "connect_failed"),
+                    "message": (auth_failure_message() if denied else
+                                "Delivery uncertain; never retry this request_id" if attempted else "Input was not sent")}
                 self._record(rid, state, result={"error": error, "persistence_verified": False})
         receipt = self._receipt(rid)
         if receipt["state"] == "uncertain":

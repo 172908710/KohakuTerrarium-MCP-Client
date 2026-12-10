@@ -83,6 +83,7 @@ class ClientGUI:
         self._runtime: KTRuntime | None = None
         self._tunnel: SSHTunnel | None = None
         self._supervisor: Supervisor | None = None
+        self._studio_auth_dialog = None
         self._tray_controller = TrayController(
             self.root,
             on_show=self._show_window,
@@ -92,6 +93,11 @@ class ClientGUI:
         self._startup_enabled = self._read_startup_state()
         self.startup_var = tk.BooleanVar(value=self._startup_enabled)
         self._build()
+        # Studio compatibility runs off-thread without adding controls or
+        # automatically opening a separate authorization window.
+        from .studio_auth_sync import StudioAutoAuthManager
+        self._studio_auth_sync = StudioAutoAuthManager(self, config_file(self.config_path).parent)
+        self._studio_auth_sync.start()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _saved_form_settings(self) -> tuple[str, str]:
@@ -179,6 +185,16 @@ class ClientGUI:
         # Keep the indeterminate bar as an internal progress signal for the
         # worker/tests, but do not show a busy animation in the compact UI.
         self.progress_bar = ttk.Progressbar(outer, mode="indeterminate")
+
+    def _open_studio_auth(self) -> None:
+        if self._closing:
+            return
+        from .studio_auth_gui import StudioAuthDialog
+        dialog = getattr(self, "_studio_auth_dialog", None)
+        if dialog is None or dialog.closed:
+            dialog = StudioAuthDialog(self, config_file(self.config_path).parent)
+            self._studio_auth_dialog = dialog
+        dialog.show()
 
     def _refresh_status_label(self, *_args: object) -> None:
         full_text = self.status_var.get()
@@ -338,6 +354,9 @@ class ClientGUI:
             self._worker = None
             if error is not None:
                 self._closing = False
+                sync = getattr(self, "_studio_auth_sync", None)
+                if sync is not None:
+                    sync.resume()
                 self.status_var.set("状态：停止未完成，请重试托盘菜单中的“退出并停止本地 MCP”。")
                 self._tray_controller.set_tooltip("KohakuTerrarium MCP - 停止失败")
                 self._show_window()
@@ -353,6 +372,12 @@ class ClientGUI:
         if self._closing:
             return
         self._closing = True
+        sync = getattr(self, "_studio_auth_sync", None)
+        if sync is not None:
+            sync.suspend()
+        dialog = getattr(self, "_studio_auth_dialog", None)
+        if dialog is not None:
+            dialog.close()
         self._shutdown_requested = True
         self.status_var.set("状态：正在停止本地 MCP 并退出…")
         self._tray_controller.set_tooltip("KohakuTerrarium MCP - 正在退出")
